@@ -15,9 +15,11 @@ from app.controllers.manager.base_manager import TaskQueueFullError
 from app.controllers.manager.memory_manager import InMemoryTaskManager
 from app.controllers.manager.redis_manager import RedisTaskManager
 from app.controllers.v1.base import new_router
+from app.models import const
 from app.models.exception import HttpException
 from app.models.schema import (
     AudioRequest,
+    BaseResponse,
     BgmRetrieveResponse,
     BgmUploadResponse,
     SubtitleRequest,
@@ -26,8 +28,9 @@ from app.models.schema import (
     TaskQueryResponse,
     TaskResponse,
     TaskVideoRequest,
+    VideoGenerationApprovalRequest,
     VideoMaterialUploadResponse,
-    VideoMaterialRetrieveResponse
+    VideoMaterialRetrieveResponse,
 )
 from app.services import state as sm
 from app.services import task as tm
@@ -230,6 +233,74 @@ def delete_video(request: Request, task_id: str = Path(..., description="Task ID
     raise HttpException(
         task_id=task_id, status_code=404, message=f"{request_id}: task not found"
     )
+
+
+@router.post(
+    "/tasks/{task_id}/approve",
+    response_model=BaseResponse,
+    summary="Approve AI video generation prompts and continue task",
+)
+def approve_video_generation(
+    background_tasks: BackgroundTasks,
+    request: Request,
+    task_id: str = Path(..., description="Task ID"),
+    body: VideoGenerationApprovalRequest = None,
+):
+    request_id = base.get_task_id(request)
+    task = sm.state.get_task(task_id)
+    if not task:
+        raise HttpException(
+            task_id=task_id, status_code=404, message=f"{request_id}: task not found"
+        )
+    if task.get("state") != const.TASK_STATE_PENDING_APPROVAL:
+        raise HttpException(
+            task_id=task_id,
+            status_code=400,
+            message=f"{request_id}: task is not awaiting approval (state={task.get('state')})",
+        )
+
+    approved_prompts = (body.approved_prompts if body else None)
+
+    try:
+        tm.resume_after_approval(task_id, approved_prompts, background_tasks)
+    except ValueError as e:
+        raise HttpException(
+            task_id=task_id, status_code=400, message=f"{request_id}: {str(e)}"
+        )
+
+    pending = task.get("pending_prompts", [])
+    effective = approved_prompts if approved_prompts is not None else pending
+    logger.info(f"task {task_id} approved with {len(effective)} prompts")
+    return utils.get_response(
+        200, {"task_id": task_id, "approved_prompts": effective}
+    )
+
+
+@router.post(
+    "/tasks/{task_id}/reject",
+    response_model=BaseResponse,
+    summary="Reject AI video generation prompts and cancel task",
+)
+def reject_video_generation(
+    request: Request,
+    task_id: str = Path(..., description="Task ID"),
+):
+    request_id = base.get_task_id(request)
+    task = sm.state.get_task(task_id)
+    if not task:
+        raise HttpException(
+            task_id=task_id, status_code=404, message=f"{request_id}: task not found"
+        )
+    if task.get("state") != const.TASK_STATE_PENDING_APPROVAL:
+        raise HttpException(
+            task_id=task_id,
+            status_code=400,
+            message=f"{request_id}: task is not awaiting approval (state={task.get('state')})",
+        )
+
+    sm.state.update_task(task_id, state=const.TASK_STATE_FAILED, progress=40)
+    logger.info(f"task {task_id} rejected by user")
+    return utils.get_response(200, {"task_id": task_id, "message": "task cancelled"})
 
 
 @router.get(

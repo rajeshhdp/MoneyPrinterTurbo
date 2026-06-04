@@ -200,6 +200,11 @@ class BaseResponse(BaseModel):
     data: Any = None
 
 
+class VideoGenerationApprovalRequest(BaseModel):
+    approved_prompts: Optional[List[str]] = None  # if None, use the pending prompts unchanged
+    notes: Optional[str] = None
+
+
 class TaskVideoRequest(VideoParams, BaseModel):
     pass
 

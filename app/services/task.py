@@ -1,3 +1,4 @@
+import json
 import math
 import os.path
 import re
@@ -196,6 +197,148 @@ def get_video_materials(task_id, params, video_terms, audio_duration):
         return downloaded_videos
 
 
+def _save_pending_approval_state(
+    task_id,
+    video_prompts,
+    video_terms,
+    video_script,
+    audio_file,
+    audio_duration,
+    subtitle_path,
+    params: VideoParams,
+):
+    """Persist pipeline mid-state so the task can resume after user approval."""
+    sm.state.update_task(
+        task_id,
+        state=const.TASK_STATE_PENDING_APPROVAL,
+        progress=40,
+        pending_prompts=video_prompts,
+        pending_video_terms=video_terms or [],
+        pending_video_script=video_script,
+        pending_audio_file=audio_file,
+        pending_audio_duration=audio_duration,
+        pending_subtitle_path=subtitle_path or "",
+        pending_params=json.dumps(params.model_dump(mode="json")),
+    )
+    logger.info(
+        f"task {task_id} paused — awaiting approval for {len(video_prompts)} video generation prompts. "
+        f"Call POST /api/v1/tasks/{task_id}/approve to continue or "
+        f"POST /api/v1/tasks/{task_id}/reject to cancel."
+    )
+
+
+def _generate_ai_videos(task_id, params, video_prompts):
+    """Generate AI video clips via OpenRouter and return local paths."""
+    logger.info(f"\n\n## generating {len(video_prompts)} AI video clips via OpenRouter")
+    video_paths = material.generate_videos_openrouter(
+        task_id=task_id,
+        prompts=video_prompts,
+        video_aspect=params.video_aspect,
+    )
+    if not video_paths:
+        sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+        logger.error("AI video generation produced no clips. Check your OpenRouter API key and model.")
+        return None
+    return video_paths
+
+
+def _continue_after_approval(
+    task_id,
+    approved_prompts,
+    params: VideoParams,
+    audio_file: str,
+    audio_duration: float,
+    subtitle_path: str,
+    video_script: str,
+):
+    """Background task that resumes the pipeline after prompt approval."""
+    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=45)
+
+    downloaded_videos = _generate_ai_videos(task_id, params, approved_prompts)
+    if not downloaded_videos:
+        return
+
+    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=50)
+
+    if type(params.video_concat_mode) is str:
+        params.video_concat_mode = VideoConcatMode(params.video_concat_mode)
+
+    final_video_paths, combined_video_paths = generate_final_videos(
+        task_id, params, downloaded_videos, audio_file, subtitle_path
+    )
+
+    if not final_video_paths:
+        sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+        return
+
+    logger.success(f"task {task_id} finished (resumed), generated {len(final_video_paths)} videos.")
+
+    cross_post_results = []
+    if upload_post.upload_post_service.is_configured() and upload_post.upload_post_service.auto_upload:
+        for vp in final_video_paths:
+            result = upload_post.cross_post_video(
+                video_path=vp,
+                title=params.video_subject or "Check out this video! #shorts #viral",
+            )
+            cross_post_results.append(result)
+
+    sm.state.update_task(
+        task_id,
+        state=const.TASK_STATE_COMPLETE,
+        progress=100,
+        videos=final_video_paths,
+        combined_videos=combined_video_paths,
+        script=video_script,
+        audio_file=audio_file,
+        audio_duration=audio_duration,
+        subtitle_path=subtitle_path,
+        cross_post_results=cross_post_results if cross_post_results else None,
+    )
+
+
+def resume_after_approval(task_id: str, approved_prompts, background_tasks):
+    """
+    Called by the approve endpoint.  Validates task state then enqueues the
+    continuation background task.
+    """
+    task_data = sm.state.get_task(task_id)
+    if not task_data:
+        raise ValueError(f"task {task_id} not found")
+
+    if task_data.get("state") != const.TASK_STATE_PENDING_APPROVAL:
+        raise ValueError(
+            f"task {task_id} is not awaiting approval (state={task_data.get('state')})"
+        )
+
+    if approved_prompts is None:
+        approved_prompts = task_data.get("pending_prompts", [])
+
+    if not approved_prompts:
+        raise ValueError("no prompts to approve")
+
+    audio_file = task_data.get("pending_audio_file", "")
+    audio_duration = float(task_data.get("pending_audio_duration", 0))
+    subtitle_path = task_data.get("pending_subtitle_path", "")
+    video_script = task_data.get("pending_video_script", "")
+    params_json = task_data.get("pending_params", "{}")
+
+    try:
+        params = VideoParams(**json.loads(params_json))
+    except Exception as e:
+        raise ValueError(f"failed to reconstruct task params: {str(e)}")
+
+    background_tasks.add_task(
+        _continue_after_approval,
+        task_id=task_id,
+        approved_prompts=approved_prompts,
+        params=params,
+        audio_file=audio_file,
+        audio_duration=audio_duration,
+        subtitle_path=subtitle_path,
+        video_script=video_script,
+    )
+
+
 def generate_final_videos(
     task_id, params, downloaded_videos, audio_file, subtitle_path
 ):
@@ -318,10 +461,42 @@ def start(task_id, params: VideoParams, stop_at: str = "video"):
 
     sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=40)
 
-    # 5. Get video materials
-    downloaded_videos = get_video_materials(
-        task_id, params, video_terms, audio_duration
-    )
+    # 5. Get video materials (or generate AI prompts and pause for approval)
+    if params.video_source == "openrouter":
+        clip_count = config.app.get("openrouter_video_clip_count", 5)
+        logger.info("\n\n## generating AI video prompts via LLM")
+        video_prompts = llm.generate_video_prompts(
+            video_subject=params.video_subject,
+            video_script=video_script,
+            video_terms=video_terms or [],
+            amount=clip_count,
+        )
+        if not video_prompts:
+            sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
+            logger.error("failed to generate AI video prompts")
+            return
+
+        require_approval = config.app.get("require_video_generation_approval", True)
+        if require_approval:
+            _save_pending_approval_state(
+                task_id=task_id,
+                video_prompts=video_prompts,
+                video_terms=video_terms,
+                video_script=video_script,
+                audio_file=audio_file,
+                audio_duration=audio_duration,
+                subtitle_path=subtitle_path,
+                params=params,
+            )
+            return  # Pipeline pauses; resume via POST /tasks/{task_id}/approve
+
+        # Approval skipped — generate immediately
+        downloaded_videos = _generate_ai_videos(task_id, params, video_prompts)
+    else:
+        downloaded_videos = get_video_materials(
+            task_id, params, video_terms, audio_duration
+        )
+
     if not downloaded_videos:
         sm.state.update_task(task_id, state=const.TASK_STATE_FAILED)
         return

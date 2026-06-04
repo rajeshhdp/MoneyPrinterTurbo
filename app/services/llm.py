@@ -748,6 +748,79 @@ Please note that you must use English for generating video search terms; Chinese
     return search_terms
 
 
+def generate_video_prompts(
+    video_subject: str,
+    video_script: str,
+    video_terms: List[str],
+    amount: int = 5,
+) -> List[str]:
+    terms_str = ", ".join(video_terms) if video_terms else video_subject
+    prompt = f"""
+# Role: AI Video Generation Prompt Writer
+
+## Goals:
+Generate {amount} detailed, cinematic prompts for an AI video generation model,
+based on the subject, script, and search terms of a short video.
+
+## Constraints:
+1. Each prompt must be a rich visual description of a video scene (2-4 sentences).
+2. Include visual style, camera angle, lighting, motion, and atmosphere.
+3. Prompts must be relevant to the video subject and script content.
+4. Return ONLY a JSON array of strings — no explanations, no markdown.
+5. Each prompt must describe a distinct, visually interesting scene.
+6. Use cinematic language: e.g. "cinematic 4K", "slow motion", "golden hour lighting".
+7. Reply in English only.
+
+## Output Example:
+["A sweeping aerial shot over golden wheat fields at dusk, slow pan, warm cinematic tones.", "Close-up of confident hands signing a contract, shallow depth of field, office background."]
+
+## Context:
+### Video Subject
+{video_subject}
+
+### Video Script (excerpt)
+{video_script[:500]}
+
+### Related Search Terms
+{terms_str}
+""".strip()
+
+    logger.info(f"generating AI video prompts for subject: {video_subject}")
+
+    prompts = []
+    response = ""
+    for i in range(_max_retries):
+        try:
+            response = _generate_response(prompt)
+            if "Error: " in response:
+                logger.error(f"failed to generate video prompts: {response}")
+                return []
+            prompts = json.loads(response)
+            if not isinstance(prompts, list) or not all(
+                isinstance(p, str) for p in prompts
+            ):
+                logger.error("video prompts response is not a list of strings.")
+                prompts = []
+                continue
+        except Exception as e:
+            logger.warning(f"failed to generate video prompts: {str(e)}")
+            if response:
+                match = re.search(r"\[.*]", response, re.DOTALL)
+                if match:
+                    try:
+                        prompts = json.loads(match.group())
+                    except Exception:
+                        pass
+
+        if prompts:
+            break
+        if i < _max_retries - 1:
+            logger.warning(f"retrying video prompt generation... {i + 1}")
+
+    logger.success(f"generated {len(prompts)} video prompts")
+    return prompts
+
+
 # =============================================================================
 # Social publishing metadata
 #

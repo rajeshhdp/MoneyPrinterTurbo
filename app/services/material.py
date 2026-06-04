@@ -1,6 +1,8 @@
+import base64
 import os
 import random
 import threading
+import time
 from typing import List
 from urllib.parse import urlencode
 
@@ -290,6 +292,219 @@ def download_videos(
         except Exception as e:
             logger.error(f"failed to download video: {utils.to_json(item)} => {str(e)}")
     logger.success(f"downloaded {len(video_paths)} videos")
+    return video_paths
+
+
+def _poll_openrouter_generation(
+    generation_id: str,
+    poll_url: str,
+    headers: dict,
+    max_polls: int = 60,
+    poll_interval: int = 10,
+) -> dict:
+    """Poll an async video generation until completed or failed."""
+    for attempt in range(max_polls):
+        time.sleep(poll_interval)
+        try:
+            r = requests.get(
+                f"{poll_url}/{generation_id}",
+                headers=headers,
+                proxies=config.proxy,
+                verify=_get_tls_verify(),
+                timeout=(30, 60),
+            )
+            r.raise_for_status()
+            result = r.json()
+        except Exception as e:
+            logger.warning(f"polling attempt {attempt + 1} failed: {str(e)}")
+            continue
+
+        status = result.get("status", "")
+        if status in ("failed", "error"):
+            raise RuntimeError(f"video generation failed: {result}")
+        if status == "completed" or ("data" in result and not status):
+            return result
+        logger.debug(f"generation {generation_id} status: {status or 'pending'} (attempt {attempt + 1}/{max_polls})")
+
+    raise TimeoutError(f"video generation timed out after {max_polls * poll_interval}s")
+
+
+def _extract_video_from_response(result: dict) -> tuple:
+    """Return (video_url, video_b64) from various API response formats."""
+    video_url = None
+    video_b64 = None
+
+    data = result.get("data")
+    if data and isinstance(data, list) and data:
+        item = data[0]
+        video_url = item.get("url") or item.get("video_url")
+        video_b64 = item.get("b64_json") or item.get("video_base64")
+    elif "url" in result:
+        video_url = result["url"]
+    elif "video_url" in result:
+        video_url = result["video_url"]
+
+    return video_url, video_b64
+
+
+def _call_openrouter_video_api(
+    api_key: str,
+    base_url: str,
+    model_name: str,
+    prompt: str,
+    video_aspect: VideoAspect,
+    save_dir: str,
+) -> str:
+    """
+    Call the OpenRouter (or compatible) video generation API for a single prompt.
+    Supports both synchronous (URL in response) and asynchronous (polling) patterns.
+    Returns the local path of the saved video, or "" on failure.
+    """
+    prompt_hash = utils.md5(f"{model_name}:{prompt}")
+    video_path = os.path.join(save_dir, f"ai-vid-{prompt_hash}.mp4")
+
+    if os.path.exists(video_path) and os.path.getsize(video_path) > 0:
+        logger.info(f"AI-generated video already cached: {video_path}")
+        return video_path
+
+    aspect = VideoAspect(video_aspect)
+    width, height = aspect.to_resolution()
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "HTTP-Referer": "https://github.com/harry0703/MoneyPrinterTurbo",
+        "X-Title": "MoneyPrinterTurbo",
+        "Content-Type": "application/json",
+    }
+
+    payload = {
+        "model": model_name,
+        "prompt": prompt,
+        "aspect_ratio": f"{width}:{height}",
+    }
+
+    endpoint = f"{base_url.rstrip('/')}/video/generations"
+    logger.info(f"calling video generation API: model={model_name}, endpoint={endpoint}")
+
+    try:
+        r = requests.post(
+            endpoint,
+            headers=headers,
+            json=payload,
+            proxies=config.proxy,
+            verify=_get_tls_verify(),
+            timeout=(30, 300),
+        )
+        r.raise_for_status()
+        result = r.json()
+    except Exception as e:
+        logger.error(f"video generation API call failed: {str(e)}")
+        return ""
+
+    # Handle async generation (API returns a generation ID to poll)
+    if "id" in result and result.get("status") in (None, "pending", "processing", "queued", "submitted"):
+        logger.info(f"async generation started, polling for completion: id={result['id']}")
+        try:
+            result = _poll_openrouter_generation(
+                generation_id=result["id"],
+                poll_url=endpoint,
+                headers=headers,
+            )
+        except Exception as e:
+            logger.error(f"polling failed: {str(e)}")
+            return ""
+
+    video_url, video_b64 = _extract_video_from_response(result)
+
+    if video_url:
+        logger.info(f"downloading generated video from URL...")
+        try:
+            vid_r = requests.get(
+                video_url,
+                headers={"User-Agent": "Mozilla/5.0"},
+                proxies=config.proxy,
+                verify=_get_tls_verify(),
+                timeout=(60, 300),
+            )
+            vid_r.raise_for_status()
+            with open(video_path, "wb") as f:
+                f.write(vid_r.content)
+        except Exception as e:
+            logger.error(f"failed to download generated video: {str(e)}")
+            return ""
+    elif video_b64:
+        try:
+            with open(video_path, "wb") as f:
+                f.write(base64.b64decode(video_b64))
+        except Exception as e:
+            logger.error(f"failed to decode base64 video: {str(e)}")
+            return ""
+    else:
+        logger.error(f"no video URL or base64 data in response: {result}")
+        return ""
+
+    if os.path.exists(video_path) and os.path.getsize(video_path) > 0:
+        logger.success(f"AI-generated video saved: {video_path}")
+        return video_path
+
+    return ""
+
+
+def generate_videos_openrouter(
+    task_id: str,
+    prompts: List[str],
+    video_aspect: VideoAspect = VideoAspect.portrait,
+    save_dir: str = "",
+) -> List[str]:
+    """
+    Generate video clips using the OpenRouter video generation API (or any compatible endpoint).
+    Each prompt produces one video clip. Failures are skipped so partial results are returned.
+    """
+    if not save_dir:
+        save_dir = utils.storage_dir("cache_videos")
+
+    material_directory = config.app.get("material_directory", "").strip()
+    if material_directory == "task":
+        material_directory = utils.task_dir(task_id)
+    elif material_directory and not os.path.isdir(material_directory):
+        material_directory = ""
+    if material_directory:
+        save_dir = material_directory
+
+    os.makedirs(save_dir, exist_ok=True)
+
+    api_key = config.app.get("openrouter_api_key", "")
+    if not api_key:
+        raise ValueError(
+            "openrouter_api_key is not set in config.toml. "
+            "Register at https://openrouter.ai/ to get an API key."
+        )
+
+    base_url = config.app.get("openrouter_base_url", "https://openrouter.ai/api/v1")
+    model_name = config.app.get("openrouter_video_model", "google/veo-2")
+
+    logger.info(f"generating {len(prompts)} AI video clips via {model_name}")
+
+    video_paths = []
+    for i, prompt in enumerate(prompts):
+        logger.info(f"generating clip {i + 1}/{len(prompts)}: {prompt[:80]}...")
+        try:
+            path = _call_openrouter_video_api(
+                api_key=api_key,
+                base_url=base_url,
+                model_name=model_name,
+                prompt=prompt,
+                video_aspect=video_aspect,
+                save_dir=save_dir,
+            )
+            if path:
+                video_paths.append(path)
+            else:
+                logger.warning(f"clip {i + 1} generation returned no result, skipping")
+        except Exception as e:
+            logger.error(f"clip {i + 1} generation failed: {str(e)}")
+
+    logger.success(f"generated {len(video_paths)}/{len(prompts)} AI video clips")
     return video_paths
 
 

@@ -63,6 +63,24 @@ ollama_base_url = ""
 # Check your available models at https://ollama.com/library
 ollama_model_name = ""
 
+########## OpenRouter Video Generation
+# Register at https://openrouter.ai/ to get your API key.
+# This key is used exclusively for AI video clip generation (video_source = "openrouter").
+# It is separate from the LLM provider used for script/terms generation.
+openrouter_api_key = ""
+# Base URL for the OpenRouter API (or any compatible video-generation endpoint).
+openrouter_base_url = "https://openrouter.ai/api/v1"
+# Video generation model. Check available models at https://openrouter.ai/models
+# Examples: "google/veo-2", "stability-ai/stable-video-diffusion"
+openrouter_video_model = "google/veo-2"
+# Number of AI video clips to generate per task.
+openrouter_video_clip_count = 5
+# When true (default), the pipeline pauses after generating video prompts and waits
+# for explicit user approval via POST /api/v1/tasks/{task_id}/approve before
+# making any paid video-generation API calls.
+# Set to false to skip the approval step and generate immediately.
+require_video_generation_approval = true
+
 ########## OpenAI API Key
 # Get your API key at https://platform.openai.com/api-keys
 # 也可以填写兼容 OpenAI Chat Completions 协议的供应商密钥，
