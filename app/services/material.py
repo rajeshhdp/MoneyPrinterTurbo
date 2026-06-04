@@ -450,6 +450,50 @@ def _call_openrouter_video_api(
     return ""
 
 
+def generate_single_video_openrouter(
+    task_id: str,
+    prompt: str,
+    video_aspect: VideoAspect = VideoAspect.portrait,
+    save_dir: str = "",
+) -> str:
+    """
+    Generate one AI video clip for a given prompt.
+    Convenience wrapper around _call_openrouter_video_api for per-prompt WebUI approval flows.
+    Returns the local file path on success, or empty string on failure.
+    """
+    if not save_dir:
+        save_dir = utils.storage_dir("cache_videos")
+
+    material_directory = config.app.get("material_directory", "").strip()
+    if material_directory == "task":
+        material_directory = utils.task_dir(task_id)
+    elif material_directory and not os.path.isdir(material_directory):
+        material_directory = ""
+    if material_directory:
+        save_dir = material_directory
+
+    os.makedirs(save_dir, exist_ok=True)
+
+    api_key = config.app.get("openrouter_api_key", "")
+    if not api_key:
+        raise ValueError(
+            "openrouter_api_key is not set in config.toml. "
+            "Register at https://openrouter.ai/ to get an API key."
+        )
+
+    base_url = config.app.get("openrouter_base_url", "https://openrouter.ai/api/v1")
+    model_name = config.app.get("openrouter_video_model", "google/veo-2")
+
+    return _call_openrouter_video_api(
+        api_key=api_key,
+        base_url=base_url,
+        model_name=model_name,
+        prompt=prompt,
+        video_aspect=video_aspect,
+        save_dir=save_dir,
+    )
+
+
 def generate_videos_openrouter(
     task_id: str,
     prompts: List[str],

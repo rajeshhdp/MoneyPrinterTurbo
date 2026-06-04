@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import webbrowser
 from uuid import UUID, uuid4
@@ -22,7 +23,7 @@ from app.models.schema import (
     VideoParams,
     VideoTransitionMode,
 )
-from app.services import llm, voice
+from app.services import llm, material, voice
 from app.services import task as tm
 from app.utils import utils
 
@@ -75,6 +76,23 @@ if "ui_language" not in st.session_state:
 if "local_video_materials" not in st.session_state:
     # 记住用户最近一次已经落盘的本地素材，避免仅修改文案后二次生成时丢失素材列表。
     st.session_state["local_video_materials"] = []
+
+# OpenRouter AI video workflow state (persisted across Streamlit reruns via session_state)
+_OR_DEFAULTS = {
+    "or_stage": "idle",      # idle | prompts_review | clips_review | complete
+    "or_task_id": None,
+    "or_script": "",
+    "or_terms": [],
+    "or_prompts": [],        # list of {text: str}
+    "or_audio_file": None,
+    "or_audio_duration": 0,
+    "or_subtitle_path": "",
+    "or_clips": [],          # list of {prompt: str, path: str}
+    "or_final_videos": [],
+}
+for _k, _v in _OR_DEFAULTS.items():
+    if _k not in st.session_state:
+        st.session_state[_k] = _v
 
 # 加载语言文件
 locales = utils.load_locales(i18n_dir)
@@ -690,14 +708,18 @@ with middle_panel:
             (tr("Pexels"), "pexels"),
             (tr("Pixabay"), "pixabay"),
             (tr("Local file"), "local"),
+            (tr("AI Video (OpenRouter)"), "openrouter"),
             (tr("TikTok"), "douyin"),
             (tr("Bilibili"), "bilibili"),
             (tr("Xiaohongshu"), "xiaohongshu"),
         ]
 
         saved_video_source_name = config.app.get("video_source", "pexels")
-        saved_video_source_index = [v[1] for v in video_sources].index(
-            saved_video_source_name
+        _source_values = [v[1] for v in video_sources]
+        saved_video_source_index = (
+            _source_values.index(saved_video_source_name)
+            if saved_video_source_name in _source_values
+            else 0
         )
 
         selected_index = st.selectbox(
@@ -717,6 +739,33 @@ with middle_panel:
                 type=local_file_types + [file_type.upper() for file_type in local_file_types],
                 accept_multiple_files=True,
             )
+
+        if params.video_source == "openrouter":
+            with st.expander("⚙️ OpenRouter AI Video Settings", expanded=True):
+                _or_api_key = st.text_input(
+                    "OpenRouter API Key",
+                    value=config.app.get("openrouter_api_key", ""),
+                    type="password",
+                    key="openrouter_api_key_input",
+                )
+                if _or_api_key:
+                    config.app["openrouter_api_key"] = _or_api_key
+                _or_model = st.text_input(
+                    "Video Generation Model",
+                    value=config.app.get("openrouter_video_model", "google/veo-2"),
+                    key="openrouter_model_input",
+                    help="Examples: google/veo-2, stability-ai/stable-video-diffusion",
+                )
+                if _or_model:
+                    config.app["openrouter_video_model"] = _or_model
+                config.app["openrouter_video_clip_count"] = st.slider(
+                    "Number of AI Clips to Generate",
+                    min_value=2,
+                    max_value=10,
+                    value=int(config.app.get("openrouter_video_clip_count", 5)),
+                    key="openrouter_clip_count_input",
+                )
+                st.caption("Register at https://openrouter.ai to get an API key.")
 
         selected_index = st.selectbox(
             tr("Video Concat Mode"),
@@ -1259,110 +1308,438 @@ with right_panel:
                     config.save_config()
                     st.success(tr("Pixabay API Key deleted successfully"))
 
-start_button = st.button(tr("Generate Video"), use_container_width=True, type="primary")
-if start_button:
-    config.save_config()
-    task_id = str(uuid4())
-    if not params.video_subject and not params.video_script:
-        st.error(tr("Video Script and Subject Cannot Both Be Empty"))
-        scroll_to_bottom()
-        st.stop()
+# ===========================================================================
+# OpenRouter AI Video Multi-Step Approval Workflow
+# ===========================================================================
 
-    if params.video_source not in ["pexels", "pixabay", "local"]:
-        st.error(tr("Please Select a Valid Video Source"))
-        scroll_to_bottom()
-        st.stop()
+def _or_reset_workflow():
+    """Clear all OpenRouter workflow state so the user can start fresh."""
+    for _k in list(st.session_state.keys()):
+        if _k.startswith(("or_", "approve_prompt_", "prompt_text_", "approve_clip_")):
+            del st.session_state[_k]
 
-    if params.video_source == "pexels" and not config.app.get("pexels_api_keys", ""):
-        st.error(tr("Please Enter the Pexels API Key"))
-        scroll_to_bottom()
-        st.stop()
 
-    if params.video_source == "pixabay" and not config.app.get("pixabay_api_keys", ""):
-        st.error(tr("Please Enter the Pixabay API Key"))
-        scroll_to_bottom()
-        st.stop()
+def _or_render_step0_start(p: VideoParams):
+    """Step 0 — Show the 'Start AI workflow' button."""
+    st.divider()
+    st.subheader("🤖 AI Video Generator (OpenRouter)")
 
-    if uploaded_audio_file:
-        task_dir = utils.task_dir(task_id)
-        # 上传文件名来自浏览器，不能直接拼到磁盘路径里；这里只保留扩展名，
-        # 并使用固定文件名保存到当前任务目录，避免路径穿越或特殊字符问题。
-        _, audio_ext = os.path.splitext(os.path.basename(uploaded_audio_file.name))
-        audio_ext = audio_ext.lower() or ".mp3"
-        custom_audio_path = os.path.join(task_dir, f"custom-audio{audio_ext}")
-        with open(custom_audio_path, "wb") as f:
-            f.write(uploaded_audio_file.getbuffer())
-        params.custom_audio_file = custom_audio_path
+    if not config.app.get("openrouter_api_key", ""):
+        st.warning("⚠️ OpenRouter API key is not configured. Fill it in the settings above.")
 
-    if uploaded_files:
-        local_videos_dir = utils.storage_dir("local_videos", create=True)
-        # 每次重新上传时都以本次选择的素材为准，避免旧素材不断重复追加。
-        params.video_materials = []
-        persisted_local_materials = []
-        for file in uploaded_files:
-            file_path = os.path.join(local_videos_dir, f"{file.file_id}_{file.name}")
-            with open(file_path, "wb") as f:
-                f.write(file.getbuffer())
-                m = MaterialInfo()
-                m.provider = "local"
-                m.url = file_path
-                params.video_materials.append(m)
-                persisted_local_materials.append(
-                    {
-                        "provider": m.provider,
-                        "url": m.url,
-                        "duration": m.duration,
-                    }
+    st.info(
+        "This workflow generates video clips using an AI model via OpenRouter.  \n"
+        "You will review and approve **prompts** first, then **generated clips**, before the final video is rendered."
+    )
+
+    if st.button("🚀 Generate AI Video Prompts", use_container_width=True, type="primary"):
+        if not config.app.get("openrouter_api_key", ""):
+            st.error("Please set your OpenRouter API key first.")
+            st.stop()
+        if not p.video_subject and not p.video_script:
+            st.error(tr("Video Script and Subject Cannot Both Be Empty"))
+            st.stop()
+
+        config.save_config()
+        _task_id = str(uuid4())
+        st.session_state["or_task_id"] = _task_id
+
+        _err = None
+        with st.spinner("Generating script and AI video prompts…"):
+            try:
+                _script = p.video_script.strip()
+                if not _script:
+                    _script = llm.generate_script(
+                        video_subject=p.video_subject,
+                        language=p.video_language,
+                        paragraph_number=p.paragraph_number,
+                        video_script_prompt=p.video_script_prompt,
+                        custom_system_prompt=p.custom_system_prompt,
+                    )
+                    if "Error:" in (_script or ""):
+                        raise RuntimeError(f"Script generation failed: {_script}")
+
+                if p.video_terms:
+                    _terms = (
+                        [t.strip() for t in re.split(r"[,，]", p.video_terms) if t.strip()]
+                        if isinstance(p.video_terms, str)
+                        else [t.strip() for t in p.video_terms if t.strip()]
+                    )
+                else:
+                    _terms = llm.generate_terms(p.video_subject, _script) or []
+
+                _clip_count = int(config.app.get("openrouter_video_clip_count", 5))
+                _ai_prompts = llm.generate_video_prompts(
+                    video_subject=p.video_subject,
+                    video_script=_script,
+                    video_terms=_terms,
+                    amount=_clip_count,
                 )
-        # 将已上传并保存到本地的视频素材写入会话，供后续只改文案时直接复用。
-        st.session_state["local_video_materials"] = persisted_local_materials
-    elif params.video_source == "local" and st.session_state["local_video_materials"]:
-        # 当用户没有重新上传文件时，复用最近一次已经保存到磁盘的本地素材列表。
-        params.video_materials = []
-        for material in st.session_state["local_video_materials"]:
-            m = MaterialInfo()
-            m.provider = material.get("provider", "local")
-            m.url = material.get("url", "")
-            m.duration = material.get("duration", 0)
-            if m.url:
-                params.video_materials.append(m)
+                if not _ai_prompts:
+                    raise RuntimeError("Failed to generate video prompts. Check your LLM settings.")
 
-    log_container = st.empty()
-    log_records = []
+                st.session_state["or_script"] = _script
+                st.session_state["or_terms"] = _terms
+                st.session_state["or_prompts"] = [{"text": _pt} for _pt in _ai_prompts]
 
-    def log_received(msg):
-        if config.ui["hide_log"]:
-            return
-        with log_container:
-            log_records.append(msg)
-            st.code("\n".join(log_records))
+            except Exception as _e:
+                _err = str(_e)
 
-    logger.add(log_received)
+        if _err:
+            st.error(f"Prompt generation error: {_err}")
+            st.stop()
 
-    st.toast(tr("Generating Video"))
-    logger.info(tr("Start Generating Video"))
-    logger.info(utils.to_json(params))
-    scroll_to_bottom()
+        with st.spinner("Generating audio and subtitles…"):
+            try:
+                _af, _ad, _sm = tm.generate_audio(
+                    task_id=_task_id,
+                    params=p,
+                    video_script=st.session_state["or_script"],
+                )
+                if not _af:
+                    raise RuntimeError("Audio generation failed.")
 
-    result = tm.start(task_id=task_id, params=params)
-    if not result or "videos" not in result:
-        st.error(tr("Video Generation Failed"))
-        logger.error(tr("Video Generation Failed"))
-        scroll_to_bottom()
-        st.stop()
+                _sp = tm.generate_subtitle(
+                    task_id=_task_id,
+                    params=p,
+                    video_script=st.session_state["or_script"],
+                    sub_maker=_sm,
+                    audio_file=_af,
+                )
+                st.session_state["or_audio_file"] = _af
+                st.session_state["or_audio_duration"] = _ad
+                st.session_state["or_subtitle_path"] = _sp or ""
 
-    video_files = result.get("videos", [])
-    st.success(tr("Video Generation Completed"))
-    try:
-        if video_files:
-            player_cols = st.columns(len(video_files) * 2 + 1)
-            for i, url in enumerate(video_files):
-                player_cols[i * 2 + 1].video(url)
-    except Exception:
-        pass
+            except Exception as _e:
+                _err = str(_e)
 
-    open_task_folder(task_id)
+        if _err:
+            st.error(f"Audio/subtitle generation error: {_err}")
+            st.stop()
+
+        st.session_state["or_stage"] = "prompts_review"
+        st.rerun()
+
+
+def _or_render_step1_prompts(p: VideoParams):
+    """Step 1 — Per-prompt approval: edit text, check to include, then send to the video API."""
+    st.divider()
+    st.subheader("🎬 Step 1 of 2 — Review & Approve AI Video Prompts")
+
+    _prompts = st.session_state.get("or_prompts", [])
+    _n = len(_prompts)
+
+    st.info(
+        f"The AI generated **{_n} scene prompts** from your topic.  \n"
+        "Edit each prompt if needed, check ✅ the ones you want, then click **Send to Video Generator**."
+    )
+
+    for _i, _p in enumerate(_prompts):
+        with st.container(border=True):
+            _c1, _c2 = st.columns([0.88, 0.12])
+            with _c1:
+                st.markdown(f"**Scene {_i + 1}**")
+            with _c2:
+                st.checkbox("✅", value=True, key=f"approve_prompt_{_i}", label_visibility="collapsed")
+            st.text_area(
+                f"Scene {_i + 1} prompt",
+                value=_p["text"],
+                height=80,
+                key=f"prompt_text_{_i}",
+                label_visibility="collapsed",
+            )
+
+    _approved_n = sum(1 for _i in range(_n) if st.session_state.get(f"approve_prompt_{_i}", True))
+
+    _cb, _cn = st.columns(2)
+    with _cb:
+        if st.button("← Start Over", use_container_width=True):
+            _or_reset_workflow()
+            st.rerun()
+    with _cn:
+        if st.button(
+            f"⬇️ Send {_approved_n} Prompt(s) to Video Generator",
+            use_container_width=True,
+            type="primary",
+            disabled=_approved_n == 0,
+        ):
+            _final_prompts = [
+                st.session_state.get(f"prompt_text_{_i}", _prompts[_i]["text"]).strip()
+                for _i in range(_n)
+                if st.session_state.get(f"approve_prompt_{_i}", True)
+                and st.session_state.get(f"prompt_text_{_i}", _prompts[_i]["text"]).strip()
+            ]
+            if not _final_prompts:
+                st.error("Approve at least one prompt before continuing.")
+                st.stop()
+
+            _task_id = st.session_state["or_task_id"]
+            _clips = []
+            _pbar = st.progress(0, text="Starting AI video generation…")
+
+            for _idx, _prompt in enumerate(_final_prompts):
+                _pbar.progress(
+                    _idx / len(_final_prompts),
+                    text=f"Generating clip {_idx + 1}/{len(_final_prompts)}: {_prompt[:60]}…",
+                )
+                try:
+                    _path = material.generate_single_video_openrouter(
+                        task_id=_task_id,
+                        prompt=_prompt,
+                        video_aspect=p.video_aspect,
+                    )
+                    _clips.append({"prompt": _prompt, "path": _path or ""})
+                except Exception as _e:
+                    logger.error(f"Clip {_idx + 1} generation failed: {_e}")
+                    _clips.append({"prompt": _prompt, "path": ""})
+
+            _pbar.progress(1.0, text="Clip generation complete!")
+
+            if not any(_c["path"] for _c in _clips):
+                st.error("All clips failed to generate. Check your OpenRouter API key and model.")
+                st.stop()
+
+            st.session_state["or_clips"] = _clips
+            st.session_state["or_stage"] = "clips_review"
+            st.rerun()
+
+
+def _or_render_step2_clips(p: VideoParams):
+    """Step 2 — Per-clip video approval: watch each clip, check to include, then render final video."""
+    st.divider()
+    st.subheader("🎬 Step 2 of 2 — Review & Approve Generated Video Clips")
+
+    _clips = st.session_state.get("or_clips", [])
+    _ok_count = sum(1 for _c in _clips if _c.get("path") and os.path.exists(_c["path"]))
+
+    st.info(
+        f"**{_ok_count} clip(s) generated** (out of {len(_clips)} prompts).  \n"
+        "Watch each clip, check ✅ the ones you want to include, then click **Generate Final Video**."
+    )
+
+    for _i, _clip in enumerate(_clips):
+        with st.container(border=True):
+            _prompt_short = (_clip["prompt"][:120] + "…") if len(_clip["prompt"]) > 120 else _clip["prompt"]
+            _path_ok = _clip.get("path") and os.path.exists(_clip["path"])
+
+            if _path_ok:
+                _cv, _cc = st.columns([0.65, 0.35])
+                with _cv:
+                    st.video(_clip["path"])
+                with _cc:
+                    st.markdown(f"**Clip {_i + 1}**")
+                    st.caption(_prompt_short)
+                    st.checkbox("✅ Include in final video", value=True, key=f"approve_clip_{_i}")
+            else:
+                _cf, _cc = st.columns([0.65, 0.35])
+                with _cf:
+                    st.warning(f"Clip {_i + 1} generation failed.")
+                with _cc:
+                    st.caption(_prompt_short)
+                    st.checkbox("✅ Include in final video", value=False, key=f"approve_clip_{_i}", disabled=True)
+
+    _approved_clips_n = sum(
+        1 for _i, _c in enumerate(_clips)
+        if _c.get("path") and os.path.exists(_c["path"])
+        and st.session_state.get(f"approve_clip_{_i}", True)
+    )
+
+    _cb, _cn = st.columns(2)
+    with _cb:
+        if st.button("← Regenerate Clips", use_container_width=True):
+            st.session_state["or_clips"] = []
+            st.session_state["or_stage"] = "prompts_review"
+            st.rerun()
+    with _cn:
+        if st.button(
+            f"🎥 Generate Final Video ({_approved_clips_n} clip(s))",
+            use_container_width=True,
+            type="primary",
+            disabled=_approved_clips_n == 0,
+        ):
+            _approved_paths = [
+                _clips[_i]["path"]
+                for _i in range(len(_clips))
+                if _clips[_i].get("path")
+                and os.path.exists(_clips[_i]["path"])
+                and st.session_state.get(f"approve_clip_{_i}", True)
+            ]
+            if not _approved_paths:
+                st.error("No approved clips to use.")
+                st.stop()
+
+            _task_id = st.session_state["or_task_id"]
+            _af = st.session_state["or_audio_file"]
+            _sp = st.session_state.get("or_subtitle_path", "")
+
+            with st.spinner("Rendering final video…"):
+                try:
+                    _p2 = p
+                    if type(_p2.video_concat_mode) is str:
+                        _p2.video_concat_mode = VideoConcatMode(_p2.video_concat_mode)
+
+                    _final_paths, _ = tm.generate_final_videos(
+                        task_id=_task_id,
+                        params=_p2,
+                        downloaded_videos=_approved_paths,
+                        audio_file=_af,
+                        subtitle_path=_sp,
+                    )
+                    if not _final_paths:
+                        raise RuntimeError("Final video generation returned no files.")
+
+                    st.session_state["or_final_videos"] = _final_paths
+                    st.session_state["or_stage"] = "complete"
+
+                except Exception as _e:
+                    st.error(f"Final video generation failed: {_e}")
+                    st.stop()
+
+            st.rerun()
+
+
+def _or_render_step3_complete():
+    """Step 3 — Display completed final videos and offer to restart."""
+    st.divider()
+    st.subheader("🎉 AI Video Generation Complete!")
+
+    _final = st.session_state.get("or_final_videos", [])
+    st.success(f"Successfully generated {len(_final)} final video(s) using AI-generated clips!")
+
+    if _final:
+        try:
+            _cols = st.columns(min(len(_final), 3))
+            for _i, _vp in enumerate(_final):
+                with _cols[_i % len(_cols)]:
+                    if os.path.exists(_vp):
+                        st.video(_vp)
+                        st.caption(os.path.basename(_vp))
+        except Exception:
+            pass
+
+    _tid = st.session_state.get("or_task_id")
+    if _tid:
+        open_task_folder(_tid)
+
     logger.info(tr("Video Generation Completed"))
     scroll_to_bottom()
+
+    if st.button("🔄 Start New AI Video Workflow", use_container_width=True):
+        _or_reset_workflow()
+        st.rerun()
+
+
+# ===========================================================================
+# Main generate button — OpenRouter uses multi-step workflow; others use tm.start()
+# ===========================================================================
+
+if params.video_source == "openrouter":
+    _or_stage = st.session_state.get("or_stage", "idle")
+    if _or_stage == "idle":
+        _or_render_step0_start(params)
+    elif _or_stage == "prompts_review":
+        _or_render_step1_prompts(params)
+    elif _or_stage == "clips_review":
+        _or_render_step2_clips(params)
+    elif _or_stage == "complete":
+        _or_render_step3_complete()
+
+else:
+    start_button = st.button(tr("Generate Video"), use_container_width=True, type="primary")
+    if start_button:
+        config.save_config()
+        task_id = str(uuid4())
+        if not params.video_subject and not params.video_script:
+            st.error(tr("Video Script and Subject Cannot Both Be Empty"))
+            scroll_to_bottom()
+            st.stop()
+
+        if params.video_source not in ["pexels", "pixabay", "local"]:
+            st.error(tr("Please Select a Valid Video Source"))
+            scroll_to_bottom()
+            st.stop()
+
+        if params.video_source == "pexels" and not config.app.get("pexels_api_keys", ""):
+            st.error(tr("Please Enter the Pexels API Key"))
+            scroll_to_bottom()
+            st.stop()
+
+        if params.video_source == "pixabay" and not config.app.get("pixabay_api_keys", ""):
+            st.error(tr("Please Enter the Pixabay API Key"))
+            scroll_to_bottom()
+            st.stop()
+
+        if uploaded_audio_file:
+            task_dir = utils.task_dir(task_id)
+            _, audio_ext = os.path.splitext(os.path.basename(uploaded_audio_file.name))
+            audio_ext = audio_ext.lower() or ".mp3"
+            custom_audio_path = os.path.join(task_dir, f"custom-audio{audio_ext}")
+            with open(custom_audio_path, "wb") as f:
+                f.write(uploaded_audio_file.getbuffer())
+            params.custom_audio_file = custom_audio_path
+
+        if uploaded_files:
+            local_videos_dir = utils.storage_dir("local_videos", create=True)
+            params.video_materials = []
+            persisted_local_materials = []
+            for file in uploaded_files:
+                file_path = os.path.join(local_videos_dir, f"{file.file_id}_{file.name}")
+                with open(file_path, "wb") as f:
+                    f.write(file.getbuffer())
+                    m = MaterialInfo()
+                    m.provider = "local"
+                    m.url = file_path
+                    params.video_materials.append(m)
+                    persisted_local_materials.append(
+                        {"provider": m.provider, "url": m.url, "duration": m.duration}
+                    )
+            st.session_state["local_video_materials"] = persisted_local_materials
+        elif params.video_source == "local" and st.session_state["local_video_materials"]:
+            params.video_materials = []
+            for _mat in st.session_state["local_video_materials"]:
+                m = MaterialInfo()
+                m.provider = _mat.get("provider", "local")
+                m.url = _mat.get("url", "")
+                m.duration = _mat.get("duration", 0)
+                if m.url:
+                    params.video_materials.append(m)
+
+        log_container = st.empty()
+        log_records = []
+
+        def log_received(msg):
+            if config.ui["hide_log"]:
+                return
+            with log_container:
+                log_records.append(msg)
+                st.code("\n".join(log_records))
+
+        logger.add(log_received)
+
+        st.toast(tr("Generating Video"))
+        logger.info(tr("Start Generating Video"))
+        logger.info(utils.to_json(params))
+        scroll_to_bottom()
+
+        result = tm.start(task_id=task_id, params=params)
+        if not result or "videos" not in result:
+            st.error(tr("Video Generation Failed"))
+            logger.error(tr("Video Generation Failed"))
+            scroll_to_bottom()
+            st.stop()
+
+        video_files = result.get("videos", [])
+        st.success(tr("Video Generation Completed"))
+        try:
+            if video_files:
+                player_cols = st.columns(len(video_files) * 2 + 1)
+                for i, url in enumerate(video_files):
+                    player_cols[i * 2 + 1].video(url)
+        except Exception:
+            pass
+
+        open_task_folder(task_id)
+        logger.info(tr("Video Generation Completed"))
+        scroll_to_bottom()
 
 config.save_config()
