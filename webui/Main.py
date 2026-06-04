@@ -754,10 +754,21 @@ with middle_panel:
                     "Video Generation Model",
                     value=config.app.get("openrouter_video_model", "google/veo-2"),
                     key="openrouter_model_input",
-                    help="Examples: google/veo-2, stability-ai/stable-video-diffusion",
+                    help="OpenRouter model ID, e.g. google/veo-2, google/veo-3, google/veo-3.1-lite",
                 )
                 if _or_model:
                     config.app["openrouter_video_model"] = _or_model
+                _or_endpoint = st.text_input(
+                    "API Endpoint (leave blank for auto-detect)",
+                    value=config.app.get("openrouter_video_endpoint", ""),
+                    key="openrouter_endpoint_input",
+                    help=(
+                        "Leave blank to try common paths automatically.\n"
+                        "If you get 404 errors, set this to the exact endpoint your model uses.\n"
+                        "For most OpenRouter video models: https://openrouter.ai/api/v1/chat/completions"
+                    ),
+                )
+                config.app["openrouter_video_endpoint"] = _or_endpoint.strip()
                 config.app["openrouter_video_clip_count"] = st.slider(
                     "Number of AI Clips to Generate",
                     min_value=2,

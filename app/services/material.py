@@ -347,6 +347,48 @@ def _extract_video_from_response(result: dict) -> tuple:
     return video_url, video_b64
 
 
+def _try_post(url, headers, payload):
+    """POST helper that returns (response_obj | None, error_str | None)."""
+    try:
+        r = requests.post(
+            url,
+            headers=headers,
+            json=payload,
+            proxies=config.proxy,
+            verify=_get_tls_verify(),
+            timeout=(30, 300),
+        )
+        return r, None
+    except Exception as e:
+        return None, str(e)
+
+
+def _extract_video_from_chat_response(result: dict) -> tuple:
+    """
+    Extract (video_url, video_b64) from an OpenAI-compatible chat completions response.
+    Some video models embed a URL or base64 data in the message content.
+    """
+    video_url = None
+    video_b64 = None
+
+    choices = result.get("choices") or []
+    if choices:
+        msg = (choices[0].get("message") or {}).get("content", "")
+        if isinstance(msg, str):
+            # URL on its own line, or inside a markdown link/code block
+            import re as _re
+            url_match = _re.search(r'https?://\S+\.mp4\S*', msg)
+            if url_match:
+                video_url = url_match.group(0).rstrip("\"'")
+        elif isinstance(msg, list):
+            for part in msg:
+                if isinstance(part, dict):
+                    video_url = video_url or part.get("video_url") or part.get("url")
+                    video_b64 = video_b64 or part.get("b64_json") or part.get("video_base64")
+
+    return video_url, video_b64
+
+
 def _call_openrouter_video_api(
     api_key: str,
     base_url: str,
@@ -356,8 +398,14 @@ def _call_openrouter_video_api(
     save_dir: str,
 ) -> str:
     """
-    Call the OpenRouter (or compatible) video generation API for a single prompt.
-    Supports both synchronous (URL in response) and asynchronous (polling) patterns.
+    Call the video generation API for a single prompt.
+
+    Endpoint resolution order:
+      1. openrouter_video_endpoint  (full URL from config, highest priority)
+      2. {base_url}/video/generations   (OpenAI-style dedicated video endpoint)
+      3. {base_url}/videos/generations  (alternative plural form)
+      4. {base_url}/chat/completions    (OpenRouter: many video models use this)
+
     Returns the local path of the saved video, or "" on failure.
     """
     prompt_hash = utils.md5(f"{model_name}:{prompt}")
@@ -369,6 +417,7 @@ def _call_openrouter_video_api(
 
     aspect = VideoAspect(video_aspect)
     width, height = aspect.to_resolution()
+    aspect_str = f"{width}:{height}"
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -377,28 +426,70 @@ def _call_openrouter_video_api(
         "Content-Type": "application/json",
     }
 
-    payload = {
-        "model": model_name,
-        "prompt": prompt,
-        "aspect_ratio": f"{width}:{height}",
-    }
+    base = base_url.rstrip("/")
 
-    endpoint = f"{base_url.rstrip('/')}/video/generations"
-    logger.info(f"calling video generation API: model={model_name}, endpoint={endpoint}")
+    # Build the ordered list of (endpoint_url, payload) to try
+    custom = config.app.get("openrouter_video_endpoint", "").strip()
+    candidates = []
 
-    try:
-        r = requests.post(
-            endpoint,
-            headers=headers,
-            json=payload,
-            proxies=config.proxy,
-            verify=_get_tls_verify(),
-            timeout=(30, 300),
-        )
-        r.raise_for_status()
+    if custom:
+        # User-supplied endpoint gets tried first and exclusively (no silent fallback)
+        candidates = [(custom, {"model": model_name, "prompt": prompt, "aspect_ratio": aspect_str})]
+    else:
+        candidates = [
+            # Dedicated video generation endpoints
+            (f"{base}/video/generations",
+             {"model": model_name, "prompt": prompt, "aspect_ratio": aspect_str}),
+            (f"{base}/videos/generations",
+             {"model": model_name, "prompt": prompt, "aspect_ratio": aspect_str}),
+            # Chat completions — works for most OpenRouter video models (Veo, etc.)
+            (f"{base}/chat/completions",
+             {"model": model_name,
+              "messages": [{"role": "user", "content": prompt}]}),
+        ]
+
+    result = None
+    used_endpoint = None
+    used_chat_format = False
+
+    for endpoint, payload in candidates:
+        logger.info(f"trying video generation endpoint: {endpoint} (model={model_name})")
+        r, err = _try_post(endpoint, headers, payload)
+
+        if err:
+            logger.warning(f"  request error: {err}")
+            continue
+
+        if r.status_code == 404:
+            logger.warning(f"  404 Not Found — skipping {endpoint}")
+            continue
+
+        if r.status_code in (401, 403):
+            logger.error(
+                f"  {r.status_code} Unauthorised/Forbidden — check your openrouter_api_key. "
+                f"Stopping retry loop."
+            )
+            return ""
+
+        try:
+            r.raise_for_status()
+        except Exception as e:
+            logger.warning(f"  HTTP error {r.status_code}: {e}")
+            continue
+
         result = r.json()
-    except Exception as e:
-        logger.error(f"video generation API call failed: {str(e)}")
+        used_endpoint = endpoint
+        used_chat_format = "chat/completions" in endpoint
+        break
+
+    if result is None:
+        logger.error(
+            f"All video generation endpoints returned 404 or failed for model '{model_name}'.\n"
+            f"  Tried: {', '.join(ep for ep, _ in candidates)}\n"
+            f"  Fix: set openrouter_video_endpoint in config.toml to the correct URL.\n"
+            f"  Example for OpenRouter: openrouter_video_endpoint = "
+            f'"https://openrouter.ai/api/v1/chat/completions"'
+        )
         return ""
 
     # Handle async generation (API returns a generation ID to poll)
@@ -407,17 +498,25 @@ def _call_openrouter_video_api(
         try:
             result = _poll_openrouter_generation(
                 generation_id=result["id"],
-                poll_url=endpoint,
+                poll_url=used_endpoint,
                 headers=headers,
             )
         except Exception as e:
             logger.error(f"polling failed: {str(e)}")
             return ""
 
-    video_url, video_b64 = _extract_video_from_response(result)
+    # Extract video URL / base64 depending on response format
+    if used_chat_format:
+        video_url, video_b64 = _extract_video_from_chat_response(result)
+    else:
+        video_url, video_b64 = _extract_video_from_response(result)
+
+    if not video_url and not video_b64:
+        # One more attempt: maybe the chat response has a nested data/url structure
+        video_url, video_b64 = _extract_video_from_response(result)
 
     if video_url:
-        logger.info(f"downloading generated video from URL...")
+        logger.info(f"downloading generated video from: {video_url[:80]}...")
         try:
             vid_r = requests.get(
                 video_url,
@@ -440,7 +539,12 @@ def _call_openrouter_video_api(
             logger.error(f"failed to decode base64 video: {str(e)}")
             return ""
     else:
-        logger.error(f"no video URL or base64 data in response: {result}")
+        logger.error(
+            f"no video URL or base64 data found in response from {used_endpoint}.\n"
+            f"  Full response: {result}\n"
+            f"  The model '{model_name}' may not support video generation via this endpoint.\n"
+            f"  Check OpenRouter docs and set openrouter_video_endpoint in config.toml."
+        )
         return ""
 
     if os.path.exists(video_path) and os.path.getsize(video_path) > 0:

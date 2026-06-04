@@ -75,6 +75,12 @@ openrouter_base_url = "https://openrouter.ai/api/v1"
 openrouter_video_model = "google/veo-2"
 # Number of AI video clips to generate per task.
 openrouter_video_clip_count = 5
+# Override the full video generation endpoint URL.
+# Leave empty to let the code try common paths automatically.
+# If you get 404 errors set this to the exact URL your provider uses.
+# For most OpenRouter video models (Veo, etc.) use the chat endpoint:
+#   openrouter_video_endpoint = "https://openrouter.ai/api/v1/chat/completions"
+openrouter_video_endpoint = ""
 # When true (default), the pipeline pauses after generating video prompts and waits
 # for explicit user approval via POST /api/v1/tasks/{task_id}/approve before
 # making any paid video-generation API calls.
